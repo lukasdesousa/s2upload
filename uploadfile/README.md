@@ -1,36 +1,142 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# S2 Upload — envio de arquivos grandes para storage S3-compatível
 
-## Getting Started
+Sistema de upload de arquivos de **mais de 10 GB** para um storage
+S3-compatível (Cloudflare R2, ou qualquer endpoint S3) usando **upload
+multipart com URLs pré-assinadas**: o navegador envia cada parte direto
+ao storage — o arquivo inteiro nunca passa pelo servidor Next.js nem é
+carregado na memória.
 
-First, run the development server:
+## Como funciona
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+1. O navegador pede ao servidor para iniciar o upload (`POST /api/upload/initiate`)
+   e recebe `key`, `uploadId`, `partSize` e `partCount`.
+2. Para cada parte, o navegador pede uma URL pré-assinada
+   (`POST /api/upload/part-url`) e faz o `PUT` direto no storage.
+3. Ao fim, o navegador pede para completar o upload
+   (`POST /api/upload/complete`) e o storage junta as partes.
+4. Dá para **pausar**, **cancelar** (abort) e **retomar** depois de
+   recarregar a página (o progresso fica salvo no `localStorage`).
+5. Também existe um **CLI** (`pnpm upload`) que faz o mesmo upload
+   direto do terminal, com retomada por arquivo de estado.
+
+## 1. Criar o bucket e o token (Cloudflare R2)
+
+1. No painel do Cloudflare, vá em **R2** e crie um bucket (ex.: `s2upload`).
+2. Em **R2 > Manage R2 API Tokens**, crie um token com a permissão
+   **Object Read & Write** nesse bucket. Anote o **Access Key ID** e o
+   **Secret Access Key** — o segredo só aparece uma vez.
+3. Anote também o **Account ID** (aparece na página do R2). O endpoint é:
+   `https://<account-id>.r2.cloudflarestorage.com`
+
+## 2. Configurar o CORS do bucket
+
+Sem CORS, o navegador não consegue fazer o `PUT` das partes nem ler o
+cabeçalho `ETag` da resposta. No painel do R2, em **Settings > CORS
+Policy** do bucket, use:
+
+```json
+[
+  {
+    "AllowedOrigins": ["http://localhost:3000", "https://seu-dominio.com"],
+    "AllowedMethods": ["PUT", "GET", "HEAD"],
+    "AllowedHeaders": ["*"],
+    "ExposeHeaders": ["ETag"],
+    "MaxAgeSeconds": 3600
+  }
+]
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Troque `https://seu-dominio.com` pela URL onde o app vai rodar em
+produção (e mantenha `http://localhost:3000` para testar local).
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## 3. Configurar as variáveis de ambiente
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+```bash
+cp .env.example .env.local
+```
 
-## Learn More
+Preencha no `.env.local`:
 
-To learn more about Next.js, take a look at the following resources:
+| Variável | Descrição |
+| --- | --- |
+| `S3_ENDPOINT` | Endpoint S3. No R2: `https://<account-id>.r2.cloudflarestorage.com` |
+| `S3_REGION` | Região. No R2 use `auto` (padrão) |
+| `S3_ACCESS_KEY_ID` | Access Key ID do token de API |
+| `S3_SECRET_ACCESS_KEY` | Secret Access Key do token de API |
+| `S3_BUCKET` | Nome do bucket |
+| `UPLOAD_PART_SIZE_MB` | (opcional) Tamanho da parte em MiB — mínimo 5, padrão 100 |
+| `UPLOAD_CONCURRENCY` | (opcional) Partes em paralelo — 1 a 32, padrão 4 |
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+O `.env.local` nunca é commitado (está no `.gitignore`).
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## 4. Rodar
 
-## Deploy on Vercel
+```bash
+pnpm install
+pnpm dev
+```
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+Abra http://localhost:3000, arraste um arquivo (ou escolha um) e
+clique em **Iniciar envio**.
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+## 5. Enviar pelo terminal (CLI)
+
+```bash
+# Envio simples (a chave é gerada: uploads/AAAAMMDD-HHMMSS-xxxxxx-nome)
+pnpm upload /caminho/do/arquivo-grande.zip
+
+# Com chave personalizada
+pnpm upload /caminho/do/arquivo-grande.zip --key backups/2026/arquivo-grande.zip
+```
+
+O progresso fica salvo em `<arquivo>.upload-state.json`, ao lado do
+arquivo. Se o processo parar (ou a conexão cair), rode o mesmo comando
+de novo: ele retoma do ponto onde parou, sem reenviar as partes prontas.
+Ao concluir, o arquivo de estado é apagado.
+
+## Limites do upload multipart (S3 / R2)
+
+| Limite | Valor |
+| --- | --- |
+| Tamanho de cada parte | 5 MiB a 5 GiB (a última parte pode ser menor) |
+| Partes por objeto | no máximo 10.000 |
+| Tamanho máximo do objeto | 5 TiB |
+| Tamanho da parte padrão | 100 MiB (cresce sozinho se o arquivo precisar de mais de 10.000 partes) |
+| Validade da URL pré-assinada de cada parte | 1 hora |
+
+Exemplo: um arquivo de 12 GB usa partes de 100 MiB (123 partes). Um
+arquivo de 1,2 TB usaria partes de ~130 MiB para caber nas 10.000 partes.
+
+## Retomada
+
+- **Na web:** o navegador salva `key`, `uploadId` e as partes já
+  enviadas (com ETag) no `localStorage`. Ao escolher o mesmo arquivo de
+  novo, aparece o botão **Retomar**.
+- **No CLI:** o estado fica em `<arquivo>.upload-state.json`. O upload
+  só é apagado do storage com o botão **Cancelar envio** (web) ou se o
+  `CompleteMultipartUpload` falhar de forma definitiva — partes órfãs de
+  uploads abandonados podem ser limpas com uma regra de ciclo de vida
+  no bucket (abortar uploads multipart incompletos após N dias).
+
+## Rotas da API
+
+| Rota | Método | Descrição |
+| --- | --- | --- |
+| `/api/upload/initiate` | POST | `{ filename, size, contentType? }` → `{ key, uploadId, partSize, partCount }` |
+| `/api/upload/part-url` | POST | `{ key, uploadId, partNumber }` → `{ url, partNumber, expiresIn }` |
+| `/api/upload/complete` | POST | `{ key, uploadId, parts: [{ PartNumber, ETag }] }` → `{ key, etag, size }` |
+| `/api/upload/abort` | POST | `{ key, uploadId }` → `{ aborted: true }` |
+| `/api/upload/status` | GET | `?key=...` → `{ exists, size, contentType, lastModified, etag }` |
+
+## Testes
+
+```bash
+pnpm test        # testes unitários + integração (offline, com S3 de mentira)
+pnpm typecheck   # tsc --noEmit
+pnpm lint        # eslint
+pnpm build       # build de produção
+```
+
+Os testes de integração usam um servidor S3 falso em memória (só
+localhost, sem nenhuma chamada real), então rodam offline com
+credenciais fictícias.
